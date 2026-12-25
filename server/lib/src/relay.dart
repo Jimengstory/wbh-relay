@@ -12,6 +12,7 @@ class _Client {
   final WebSocket ws;
   final DeviceRec dev;
   int lastFrameAt;
+  bool supportsProbe = false;
   Timer? probeTimer;
 
   _Client(this.ws, this.dev) : lastFrameAt = nowMs();
@@ -167,7 +168,7 @@ class Relay {
       return _json(req, 400, {'error': 'websocket expected'});
     }
     final ws = await WebSocketTransformer.upgrade(req);
-    ws.pingInterval = const Duration(seconds: 60);
+    ws.pingInterval = const Duration(seconds: 12);
 
     final old = _clients[dev.id];
     final client = _Client(ws, dev);
@@ -199,7 +200,7 @@ class Relay {
   /// Detects abruptly dropped mobile networks (airplane mode / Wi-Fi+5G toggled off)
   /// within ~6 seconds instead of waiting minutes for proxy TCP keepalive timeout.
   void _armLivenessProbe(_Client c) {
-    if (c.probeTimer != null || _clients[c.dev.id] != c) return;
+    if (!c.supportsProbe || c.probeTimer != null || _clients[c.dev.id] != c) return;
     final armedAt = nowMs();
     c.send({'op': 'probe', 'serverTime': armedAt});
     c.probeTimer = Timer(probeTimeout, () {
@@ -244,9 +245,11 @@ class Relay {
 
     switch (f['op']) {
       case Op.ping:
+        c.supportsProbe = true;
         c.send({'op': Op.pong, 'serverTime': nowMs()});
 
       case Op.hello:
+        if (f['probe'] == true) c.supportsProbe = true;
         final rawSince = f['since'] as int? ?? 0;
         final since = rawSince > store.seq ? 0 : rawSince;
         c.send({
