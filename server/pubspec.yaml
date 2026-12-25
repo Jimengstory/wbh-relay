@@ -1,0 +1,16 @@
+name: wbh_server
+description: WayBackHome relay server (pairing, encrypted envelope relay, offline watchdog).
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  crypto: ^3.0.0
+  qr: ^3.0.0
+  wbh_protocol:
+    path: ../packages/wbh_protocol
+
+dev_dependencies:
+  test: ^1.25.0

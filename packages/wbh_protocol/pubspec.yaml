@@ -1,0 +1,13 @@
+name: wbh_protocol
+description: Shared wire protocol, payloads and end-to-end crypto for WayBackHome.
+version: 0.1.0
+publish_to: none
+
+environment:
+  sdk: ^3.10.0
+
+dependencies:
+  cryptography: ^2.7.0
+
+dev_dependencies:
+  test: ^1.25.0

@@ -1,0 +1,302 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:wbh_protocol/wbh_protocol.dart';
+
+import 'store.dart';
+
+void _log(String m) => stdout.writeln('${DateTime.now().toIso8601String()} $m');
+
+class _Client {
+  final WebSocket ws;
+  final DeviceRec dev;
+  _Client(this.ws, this.dev);
+
+  void send(Map<String, dynamic> frame) {
+    if (ws.readyState != WebSocket.open) return;
+    try {
+      ws.add(jsonEncode(frame));
+    } catch (_) {
+      // socket closing concurrently; the close handler cleans up
+    }
+  }
+}
+
+/// HTTP pairing API + WebSocket relay + offline watchdog.
+class Relay {
+  final Store store;
+  final int retentionDays;
+  final Duration watchdogInterval;
+  final Map<String, _Client> _clients = {};
+  final List<Timer> _timers = [];
+
+  Relay(this.store, {this.retentionDays = 30, this.watchdogInterval = const Duration(seconds: 30)});
+
+  void start() {
+    _timers.add(Timer.periodic(watchdogInterval, (_) => runWatchdog()));
+    _timers.add(Timer.periodic(const Duration(minutes: 1), (_) => store.flushIfDirty()));
+    _timers.add(Timer.periodic(const Duration(hours: 1), (_) => _purge()));
+    _purge();
+  }
+
+  Future<void> stop() async {
+    for (final t in _timers) {
+      t.cancel();
+    }
+    for (final c in _clients.values.toList()) {
+      await c.ws.close();
+    }
+    await store.saveState();
+  }
+
+  bool isOnline(String deviceId) => _clients.containsKey(deviceId);
+
+  // ---- HTTP ---------------------------------------------------------------
+
+  Future<void> handle(HttpRequest req) async {
+    final path = req.uri.path;
+    try {
+      if (path == '/v1/ws') return await _upgrade(req);
+      if (path == '/' || path == '/healthz' || path == '/v1/health') {
+        return _json(req, 200, {'service': 'WayBackHome Relay', 'ok': true, 'time': nowMs()});
+      }
+      if (req.method == 'POST' && path == '/v1/pair/create') return await _create(req);
+      if (req.method == 'POST' && path == '/v1/pair/join') return await _join(req);
+      if (req.method == 'GET' && path == '/v1/pair/status') return _status(req);
+      return _json(req, 404, {'error': 'not found'});
+    } catch (e) {
+      _log('error on $path: $e');
+      return _json(req, 400, {'error': 'bad request'});
+    }
+  }
+
+  Future<void> _create(HttpRequest req) async {
+    final body = await _body(req);
+    if (!constantTimeEquals(body['createKey'] as String? ?? '', store.createKey)) {
+      return _json(req, 403, {'error': 'invalid setup code'});
+    }
+    final proof = body['joinProof'] as String;
+    final pair = PairRec(id: randomId(12), createdAt: nowMs(), joinProof: proof);
+    store.pairs[pair.id] = pair;
+    final (dev, token) = store.addDevice(pair, 'a');
+    await store.saveState();
+    _log('pair ${pair.id} created');
+    _json(req, 200, {'pairId': pair.id, 'deviceId': dev.id, 'token': token});
+  }
+
+  Future<void> _join(HttpRequest req) async {
+    final body = await _body(req);
+    final pair = store.pairs[body['pairId'] as String? ?? ''];
+    final proof = body['joinProof'] as String? ?? '';
+    if (pair == null ||
+        pair.complete ||
+        pair.joinProof == null ||
+        !constantTimeEquals(proof, pair.joinProof!)) {
+      return _json(req, 403, {'error': 'invite invalid or already used'});
+    }
+    pair.joinProof = null;
+    pair.sealedKey = body['sealedKey'] as String;
+    final (dev, token) = store.addDevice(pair, 'b');
+    await store.saveState();
+    _log('pair ${pair.id} joined');
+    final inviter = store.partnerOf(dev);
+    if (inviter != null) {
+      _clients[inviter.id]?.send({
+        'op': Op.presence,
+        ...Presence(online: true, lastSeen: dev.lastSeen).toJson(),
+      });
+    }
+    _json(req, 200, {'deviceId': dev.id, 'token': token});
+  }
+
+  void _status(HttpRequest req) {
+    final dev = _auth(req);
+    if (dev == null) return _json(req, 401, {'error': 'unauthorized'});
+    final pair = store.pairs[dev.pairId]!;
+    _json(req, 200, {
+      'complete': pair.complete,
+      if (dev.role == 'a') 'sealedKey': pair.sealedKey,
+    });
+  }
+
+  DeviceRec? _auth(HttpRequest req) {
+    final h = req.headers.value(HttpHeaders.authorizationHeader) ?? '';
+    if (!h.startsWith('Bearer ')) return null;
+    return store.deviceByToken(h.substring(7).trim());
+  }
+
+  static Future<Map<String, dynamic>> _body(HttpRequest req) async {
+    final text = await utf8.decoder.bind(req).join();
+    if (text.length > 64 * 1024) throw const FormatException('too large');
+    return jsonDecode(text) as Map<String, dynamic>;
+  }
+
+  static void _json(HttpRequest req, int status, Map<String, dynamic> body) {
+    req.response
+      ..statusCode = status
+      ..headers.contentType = ContentType.json
+      ..write(jsonEncode(body));
+    req.response.close();
+  }
+
+  // ---- WebSocket ----------------------------------------------------------
+
+  Future<void> _upgrade(HttpRequest req) async {
+    final dev = _auth(req);
+    if (dev == null) return _json(req, 401, {'error': 'unauthorized'});
+    if (!WebSocketTransformer.isUpgradeRequest(req)) {
+      return _json(req, 400, {'error': 'websocket expected'});
+    }
+    final ws = await WebSocketTransformer.upgrade(req);
+    ws.pingInterval = const Duration(seconds: 60);
+
+    final old = _clients[dev.id];
+    final client = _Client(ws, dev);
+    _clients[dev.id] = client;
+    if (old != null) await old.ws.close(4000, 'replaced');
+
+    _touch(dev);
+    _notifyPartnerPresence(dev, online: true);
+
+    ws.listen(
+      (data) => _onFrame(client, data),
+      onDone: () => _onClose(client),
+      onError: (_) => _onClose(client),
+      cancelOnError: true,
+    );
+  }
+
+  void _onClose(_Client c) {
+    if (_clients[c.dev.id] != c) return; // replaced by a newer connection
+    _clients.remove(c.dev.id);
+    _notifyPartnerPresence(c.dev, online: false);
+  }
+
+  Future<void> _onFrame(_Client c, dynamic data) async {
+    if (data is! String || data.length > 256 * 1024) return;
+    Map<String, dynamic> f;
+    try {
+      f = jsonDecode(data) as Map<String, dynamic>;
+    } catch (_) {
+      return;
+    }
+    final dev = c.dev;
+    if (!store.devices.containsKey(dev.id)) {
+      await c.ws.close(4001, 'unpaired');
+      return;
+    }
+    _touch(dev);
+    final partner = store.partnerOf(dev);
+
+    switch (f['op']) {
+      case Op.ping:
+        c.send({'op': Op.pong, 'serverTime': nowMs()});
+
+      case Op.hello:
+        final rawSince = f['since'] as int? ?? 0;
+        final since = rawSince > store.seq ? 0 : rawSince;
+        c.send({
+          'op': Op.welcome,
+          'deviceId': dev.id,
+          'role': dev.role,
+          'paired': partner != null,
+          'partner': _presenceOf(partner)?.toJson(),
+          'offlineMinutes': dev.offlineMinutes,
+          'serverTime': nowMs(),
+        });
+        var cursor = since;
+        for (final e in store.backlog(dev.id, since)) {
+          c.send(e.toFrame());
+          cursor = e.seq;
+        }
+        c.send({'op': Op.synced, 'cursor': cursor});
+
+      case Op.send:
+        final kind = f['kind'] as String?;
+        final blob = f['blob'] as String?;
+        if (partner == null || kind == null || blob == null || !Kind.all.contains(kind)) {
+          c.send({'op': Op.error, 'cid': f['cid'], 'msg': 'cannot send'});
+          return;
+        }
+        final e = await store.append(
+            pairId: dev.pairId, from: dev.id, to: partner.id, kind: kind, blob: blob);
+        _clients[partner.id]?.send(e.toFrame());
+        c.send({'op': Op.ack, 'cid': f['cid'], 'seq': e.seq, 'ts': e.ts});
+
+      case Op.settings:
+        final m = f['offlineMinutes'];
+        if (m is int && m >= 5 && m <= 24 * 60) {
+          dev.offlineMinutes = m;
+          await store.saveState();
+        }
+        c.send({'op': Op.ack, 'cid': f['cid']});
+
+      case Op.deleteMine:
+        final kind = f['kind'] as String?;
+        final from = f['from'] as int? ?? 0;
+        final to = f['to'] as int? ?? nowMs();
+        final n = await store.deleteWhere((e) =>
+            e.from == dev.id && (kind == null || e.kind == kind) && e.ts >= from && e.ts <= to);
+        _log('device ${dev.id} deleted $n envelopes');
+        c.send({'op': Op.ack, 'cid': f['cid'], 'deleted': n});
+
+      case Op.unpair:
+        _log('pair ${dev.pairId} unpaired');
+        final partnerClient = partner == null ? null : _clients[partner.id];
+        await store.deletePair(dev.pairId);
+        c.send({'op': Op.ack, 'cid': f['cid']});
+        await c.ws.close(4001, 'unpaired');
+        await partnerClient?.ws.close(4001, 'unpaired');
+    }
+  }
+
+  // ---- presence & watchdog ------------------------------------------------
+
+  Presence? _presenceOf(DeviceRec? d) => d == null
+      ? null
+      : Presence(online: isOnline(d.id), lastSeen: d.lastSeen, offlineAlerted: d.offlineAlerted);
+
+  void _notifyPartnerPresence(DeviceRec dev, {required bool online}) {
+    final partner = store.partnerOf(dev);
+    if (partner == null) return;
+    _clients[partner.id]?.send({'op': Op.presence, ..._presenceOf(dev)!.toJson()});
+  }
+
+  void _touch(DeviceRec dev) {
+    dev.lastSeen = nowMs();
+    store.markDirty();
+    if (dev.offlineAlerted) {
+      dev.offlineAlerted = false;
+      final partner = store.partnerOf(dev);
+      if (partner != null) {
+        _clients[partner.id]?.send(
+            {'op': Op.alert, 'type': AlertType.partnerOnline, 'lastSeen': dev.lastSeen});
+      }
+      _log('device ${dev.id} back online');
+    }
+  }
+
+  /// Public for tests; normally driven by a timer.
+  void runWatchdog() {
+    final now = nowMs();
+    for (final dev in store.devices.values) {
+      if (dev.offlineAlerted) continue;
+      final watcher = store.partnerOf(dev);
+      if (watcher == null) continue;
+      if (now - dev.lastSeen < watcher.offlineMinutes * 60000) continue;
+      dev.offlineAlerted = true;
+      store.markDirty();
+      _log('device ${dev.id} silent for ${(now - dev.lastSeen) ~/ 60000} min -> alert');
+      // If the watcher is offline it will learn this from `welcome.partner.offlineAlerted`.
+      _clients[watcher.id]?.send(
+          {'op': Op.alert, 'type': AlertType.partnerOffline, 'lastSeen': dev.lastSeen});
+    }
+  }
+
+  Future<void> _purge() async {
+    final cutoff = nowMs() - retentionDays * Duration.millisecondsPerDay;
+    final n = await store.purgeOlderThan(cutoff);
+    if (n > 0) _log('purged $n envelopes older than $retentionDays days');
+  }
+}
