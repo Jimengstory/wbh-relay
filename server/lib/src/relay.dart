@@ -11,7 +11,15 @@ void _log(String m) => stdout.writeln('${DateTime.now().toIso8601String()} $m');
 class _Client {
   final WebSocket ws;
   final DeviceRec dev;
-  _Client(this.ws, this.dev);
+  int lastFrameAt;
+  Timer? probeTimer;
+
+  _Client(this.ws, this.dev) : lastFrameAt = nowMs();
+
+  void clearProbe() {
+    probeTimer?.cancel();
+    probeTimer = null;
+  }
 
   void send(Map<String, dynamic> frame) {
     if (ws.readyState != WebSocket.open) return;
@@ -28,13 +36,22 @@ class Relay {
   final Store store;
   final int retentionDays;
   final Duration watchdogInterval;
+  final Duration staleClientTimeout;
+  final Duration probeTimeout;
   final Map<String, _Client> _clients = {};
   final List<Timer> _timers = [];
 
-  Relay(this.store, {this.retentionDays = 30, this.watchdogInterval = const Duration(seconds: 30)});
+  Relay(
+    this.store, {
+    this.retentionDays = 30,
+    this.watchdogInterval = const Duration(seconds: 30),
+    this.staleClientTimeout = const Duration(seconds: 24),
+    this.probeTimeout = const Duration(seconds: 6),
+  });
 
   void start() {
     _timers.add(Timer.periodic(watchdogInterval, (_) => runWatchdog()));
+    _timers.add(Timer.periodic(const Duration(seconds: 6), (_) => sweepStaleClients()));
     _timers.add(Timer.periodic(const Duration(minutes: 1), (_) => store.flushIfDirty()));
     _timers.add(Timer.periodic(const Duration(hours: 1), (_) => _purge()));
     _purge();
@@ -45,6 +62,7 @@ class Relay {
       t.cancel();
     }
     for (final c in _clients.values.toList()) {
+      c.clearProbe();
       await c.ws.close();
     }
     await store.saveState();
@@ -154,7 +172,10 @@ class Relay {
     final old = _clients[dev.id];
     final client = _Client(ws, dev);
     _clients[dev.id] = client;
-    if (old != null) await old.ws.close(4000, 'replaced');
+    if (old != null) {
+      old.clearProbe();
+      await old.ws.close(4000, 'replaced');
+    }
 
     _touch(dev);
     _notifyPartnerPresence(dev, online: true);
@@ -168,13 +189,45 @@ class Relay {
   }
 
   void _onClose(_Client c) {
+    c.clearProbe();
     if (_clients[c.dev.id] != c) return; // replaced by a newer connection
     _clients.remove(c.dev.id);
     _notifyPartnerPresence(c.dev, online: false);
   }
 
+  /// Actively probes [c] and evicts it if no frame returns within [probeTimeout].
+  /// Detects abruptly dropped mobile networks (airplane mode / Wi-Fi+5G toggled off)
+  /// within ~6 seconds instead of waiting minutes for proxy TCP keepalive timeout.
+  void _armLivenessProbe(_Client c) {
+    if (c.probeTimer != null || _clients[c.dev.id] != c) return;
+    final armedAt = nowMs();
+    c.send({'op': 'probe', 'serverTime': armedAt});
+    c.probeTimer = Timer(probeTimeout, () {
+      c.probeTimer = null;
+      if (_clients[c.dev.id] != c) return;
+      if (c.lastFrameAt >= armedAt) return;
+      _log('device ${c.dev.id} failed liveness probe -> offline');
+      _clients.remove(c.dev.id);
+      _notifyPartnerPresence(c.dev, online: false);
+      unawaited(c.ws.close(4002, 'heartbeat timeout').catchError((_) {}));
+    });
+  }
+
+  /// Periodic sweep for idle half-open connections.
+  void sweepStaleClients() {
+    final now = nowMs();
+    final cutoff = staleClientTimeout.inMilliseconds;
+    for (final c in _clients.values.toList()) {
+      if (now - c.lastFrameAt >= cutoff) {
+        _armLivenessProbe(c);
+      }
+    }
+  }
+
   Future<void> _onFrame(_Client c, dynamic data) async {
     if (data is! String || data.length > 256 * 1024) return;
+    c.lastFrameAt = nowMs();
+    c.clearProbe();
     Map<String, dynamic> f;
     try {
       f = jsonDecode(data) as Map<String, dynamic>;
@@ -221,7 +274,14 @@ class Relay {
         }
         final e = await store.append(
             pairId: dev.pairId, from: dev.id, to: partner.id, kind: kind, blob: blob);
-        _clients[partner.id]?.send(e.toFrame());
+        final partnerClient = _clients[partner.id];
+        if (partnerClient != null) {
+          partnerClient.send(e.toFrame());
+          // Verify partner socket is genuinely alive (catches abrupt radio-off in ~6s).
+          if (nowMs() - partnerClient.lastFrameAt > 1500) {
+            _armLivenessProbe(partnerClient);
+          }
+        }
         c.send({'op': Op.ack, 'cid': f['cid'], 'seq': e.seq, 'ts': e.ts});
 
       case Op.settings:
