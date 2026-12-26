@@ -46,13 +46,13 @@ class Relay {
     this.store, {
     this.retentionDays = 30,
     this.watchdogInterval = const Duration(seconds: 30),
-    this.staleClientTimeout = const Duration(seconds: 24),
-    this.probeTimeout = const Duration(seconds: 6),
+    this.staleClientTimeout = const Duration(seconds: 10),
+    this.probeTimeout = const Duration(seconds: 4),
   });
 
   void start() {
     _timers.add(Timer.periodic(watchdogInterval, (_) => runWatchdog()));
-    _timers.add(Timer.periodic(const Duration(seconds: 6), (_) => sweepStaleClients()));
+    _timers.add(Timer.periodic(const Duration(seconds: 3), (_) => sweepStaleClients()));
     _timers.add(Timer.periodic(const Duration(minutes: 1), (_) => store.flushIfDirty()));
     _timers.add(Timer.periodic(const Duration(hours: 1), (_) => _purge()));
     _purge();
@@ -168,7 +168,7 @@ class Relay {
       return _json(req, 400, {'error': 'websocket expected'});
     }
     final ws = await WebSocketTransformer.upgrade(req);
-    ws.pingInterval = const Duration(seconds: 12);
+    ws.pingInterval = const Duration(seconds: 10);
 
     final old = _clients[dev.id];
     final client = _Client(ws, dev);
