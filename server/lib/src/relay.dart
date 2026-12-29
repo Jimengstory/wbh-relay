@@ -46,13 +46,13 @@ class Relay {
     this.store, {
     this.retentionDays = 30,
     this.watchdogInterval = const Duration(seconds: 30),
-    this.staleClientTimeout = const Duration(seconds: 10),
+    this.staleClientTimeout = const Duration(seconds: 8),
     this.probeTimeout = const Duration(seconds: 4),
   });
 
   void start() {
     _timers.add(Timer.periodic(watchdogInterval, (_) => runWatchdog()));
-    _timers.add(Timer.periodic(const Duration(seconds: 3), (_) => sweepStaleClients()));
+    _timers.add(Timer.periodic(const Duration(seconds: 2), (_) => sweepStaleClients()));
     _timers.add(Timer.periodic(const Duration(minutes: 1), (_) => store.flushIfDirty()));
     _timers.add(Timer.periodic(const Duration(hours: 1), (_) => _purge()));
     _purge();
@@ -200,7 +200,7 @@ class Relay {
   /// Detects abruptly dropped mobile networks (airplane mode / Wi-Fi+5G toggled off)
   /// within ~6 seconds instead of waiting minutes for proxy TCP keepalive timeout.
   void _armLivenessProbe(_Client c) {
-    if (!c.supportsProbe || c.probeTimer != null || _clients[c.dev.id] != c) return;
+    if (c.probeTimer != null || _clients[c.dev.id] != c) return;
     final armedAt = nowMs();
     c.send({'op': 'probe', 'serverTime': armedAt});
     c.probeTimer = Timer(probeTimeout, () {
@@ -244,6 +244,15 @@ class Relay {
     final partner = store.partnerOf(dev);
 
     switch (f['op']) {
+      case 'bye':
+        _log('device ${dev.id} sent bye/shutdown -> offline');
+        c.clearProbe();
+        if (_clients[dev.id] == c) {
+          _clients.remove(dev.id);
+          _notifyPartnerPresence(dev, online: false);
+        }
+        await c.ws.close(1000, 'bye');
+
       case Op.ping:
         c.supportsProbe = true;
         c.send({'op': Op.pong, 'serverTime': nowMs()});
