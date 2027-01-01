@@ -46,13 +46,13 @@ class Relay {
     this.store, {
     this.retentionDays = 30,
     this.watchdogInterval = const Duration(seconds: 30),
-    this.staleClientTimeout = const Duration(seconds: 8),
-    this.probeTimeout = const Duration(seconds: 4),
+    this.staleClientTimeout = const Duration(seconds: 18),
+    this.probeTimeout = const Duration(seconds: 7),
   });
 
   void start() {
     _timers.add(Timer.periodic(watchdogInterval, (_) => runWatchdog()));
-    _timers.add(Timer.periodic(const Duration(seconds: 2), (_) => sweepStaleClients()));
+    _timers.add(Timer.periodic(const Duration(seconds: 3), (_) => sweepStaleClients()));
     _timers.add(Timer.periodic(const Duration(minutes: 1), (_) => store.flushIfDirty()));
     _timers.add(Timer.periodic(const Duration(hours: 1), (_) => _purge()));
     _purge();
@@ -293,8 +293,8 @@ class Relay {
         final partnerClient = _clients[partner.id];
         if (partnerClient != null) {
           partnerClient.send(e.toFrame());
-          // Verify partner socket is genuinely alive (catches abrupt radio-off in ~6s).
-          if (nowMs() - partnerClient.lastFrameAt > 1500) {
+          // Verify partner socket is genuinely alive when actively sending a message/command.
+          if (nowMs() - partnerClient.lastFrameAt > 3000) {
             _armLivenessProbe(partnerClient);
           }
         }
