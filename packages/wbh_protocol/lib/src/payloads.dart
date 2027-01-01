@@ -87,6 +87,9 @@ class Evt {
   /// Remote command to partner. data: {name: Cmd.*, until: ms?}
   static const cmd = 'cmd';
 
+  /// data: {id: String?, upTo: ms} — my phone received and stored your message(s)
+  static const delivered = 'delivered';
+
   /// data: {upTo: ms} — I have read your messages up to this time
   static const read = 'read';
 

@@ -255,7 +255,11 @@ class Relay {
 
       case Op.ping:
         c.supportsProbe = true;
-        c.send({'op': Op.pong, 'serverTime': nowMs()});
+        c.send({
+          'op': Op.pong,
+          'serverTime': nowMs(),
+          if (partner != null) 'partner': _presenceOf(partner)!.toJson(),
+        });
 
       case Op.hello:
         if (f['probe'] == true) c.supportsProbe = true;
