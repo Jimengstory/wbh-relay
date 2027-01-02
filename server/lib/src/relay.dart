@@ -39,6 +39,7 @@ class Relay {
   final Duration watchdogInterval;
   final Duration staleClientTimeout;
   final Duration probeTimeout;
+  final Duration onDemandProbeTimeout;
   final Map<String, _Client> _clients = {};
   final Map<String, List<int>> _pairRateBuckets = {};
   final List<Timer> _timers = [];
@@ -47,13 +48,18 @@ class Relay {
     this.store, {
     this.retentionDays = 30,
     this.watchdogInterval = const Duration(seconds: 30),
-    this.staleClientTimeout = const Duration(seconds: 18),
-    this.probeTimeout = const Duration(seconds: 7),
+    // Screen-off mobile standby friendly defaults: tolerate 5G DRX / Wi-Fi DTIM
+    // sleep without false eviction while neither user is actively looking,
+    // paired with fast 8s on-demand probing whenever the partner opens the app
+    // (`watch: true`) or sends a message/command!
+    this.staleClientTimeout = const Duration(seconds: 50),
+    this.probeTimeout = const Duration(seconds: 15),
+    this.onDemandProbeTimeout = const Duration(seconds: 8),
   });
 
   void start() {
     _timers.add(Timer.periodic(watchdogInterval, (_) => runWatchdog()));
-    _timers.add(Timer.periodic(const Duration(seconds: 3), (_) => sweepStaleClients()));
+    _timers.add(Timer.periodic(const Duration(seconds: 5), (_) => sweepStaleClients()));
     _timers.add(Timer.periodic(const Duration(minutes: 1), (_) => store.flushIfDirty()));
     _timers.add(Timer.periodic(const Duration(hours: 1), (_) => _purge()));
     _purge();
@@ -207,7 +213,9 @@ class Relay {
       return _json(req, 400, {'error': 'websocket expected'});
     }
     final ws = await WebSocketTransformer.upgrade(req);
-    ws.pingInterval = const Duration(seconds: 10);
+    // 45s transport ping prevents reverse-proxy NAT idle drops without waking
+    // screen-locked mobile radios 12 times/min or killing 10s DRX transitions!
+    ws.pingInterval = const Duration(seconds: 45);
 
     final old = _clients[dev.id];
     final client = _Client(ws, dev);
@@ -235,14 +243,16 @@ class Relay {
     _notifyPartnerPresence(c.dev, online: false);
   }
 
-  /// Actively probes [c] and evicts it if no frame returns within [probeTimeout].
-  /// Detects abruptly dropped mobile networks (airplane mode / Wi-Fi+5G toggled off)
-  /// within ~6 seconds instead of waiting minutes for proxy TCP keepalive timeout.
-  void _armLivenessProbe(_Client c) {
+  /// Actively probes [c] and evicts it if no frame returns within [timeout]
+  /// (defaults to [probeTimeout]). An inbound TCP data frame (`probe`) wakes
+  /// a sleeping screen-off mobile modem via hardware IRQ if radios are on,
+  /// while catching genuinely disconnected radios within [timeout].
+  void _armLivenessProbe(_Client c, {Duration? timeout}) {
     if (c.probeTimer != null || _clients[c.dev.id] != c) return;
     final armedAt = nowMs();
+    final wait = timeout ?? probeTimeout;
     c.send({'op': 'probe', 'serverTime': armedAt});
-    c.probeTimer = Timer(probeTimeout, () {
+    c.probeTimer = Timer(wait, () {
       c.probeTimer = null;
       if (_clients[c.dev.id] != c) return;
       if (c.lastFrameAt >= armedAt) return;
@@ -297,6 +307,12 @@ class Relay {
 
         case Op.ping:
           c.supportsProbe = true;
+          if (f['watch'] == true && partner != null) {
+            final pc = _clients[partner.id];
+            if (pc != null && nowMs() - pc.lastFrameAt > 5000) {
+              _armLivenessProbe(pc, timeout: onDemandProbeTimeout);
+            }
+          }
           c.send({
             'op': Op.pong,
             'serverTime': nowMs(),
@@ -305,6 +321,12 @@ class Relay {
 
         case Op.hello:
           if (f['probe'] == true) c.supportsProbe = true;
+          if (partner != null) {
+            final pc = _clients[partner.id];
+            if (pc != null && nowMs() - pc.lastFrameAt > 5000) {
+              _armLivenessProbe(pc, timeout: onDemandProbeTimeout);
+            }
+          }
           final rawSince = f['since'] is int ? f['since'] as int : 0;
           final since = (rawSince < 0 || rawSince > store.seq) ? 0 : rawSince;
           c.send({
@@ -341,7 +363,7 @@ class Relay {
             partnerClient.send(e.toFrame());
             // Verify partner socket is genuinely alive when actively sending a message/command.
             if (nowMs() - partnerClient.lastFrameAt > 3000) {
-              _armLivenessProbe(partnerClient);
+              _armLivenessProbe(partnerClient, timeout: onDemandProbeTimeout);
             }
           }
           c.send({'op': Op.ack, 'cid': f['cid'], 'seq': e.seq, 'ts': e.ts});
