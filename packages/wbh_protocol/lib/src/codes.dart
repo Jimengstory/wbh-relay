@@ -13,6 +13,12 @@ class ServerInfo {
 
   const ServerInfo({required this.host, required this.certFp});
 
+  static final RegExp _validHostRe =
+      RegExp(r'^[a-zA-Z0-9.\-\[\]:]{1,253}$');
+
+  static bool isValidHost(String h) =>
+      _validHostRe.hasMatch(h) && !h.contains('..') && !h.startsWith('-');
+
   bool get tls => certFp.isNotEmpty;
   String get httpBase => '${tls ? 'https' : 'http'}://$host';
   String get wsUrl => '${tls ? 'wss' : 'ws'}://$host/v1/ws';
@@ -37,11 +43,16 @@ class SetupCode {
 
   static SetupCode? tryParse(String raw) {
     final s = raw.trim();
-    if (!s.startsWith(prefix)) return null;
+    if (!s.startsWith(prefix) || s.length > 2048) return null;
     try {
       final j = jsonDecode(utf8.decode(b64uDecode(s.substring(prefix.length))))
           as Map<String, dynamic>;
-      return SetupCode(server: ServerInfo.fromJson(j), createKey: j['k'] as String);
+      final srv = ServerInfo.fromJson(j);
+      final k = j['k'] as String;
+      if (!ServerInfo.isValidHost(srv.host) || k.isEmpty || k.length > 256) {
+        return null;
+      }
+      return SetupCode(server: srv, createKey: k);
     } catch (_) {
       return null;
     }
@@ -77,15 +88,27 @@ class InviteCode {
 
   static InviteCode? tryParse(String raw) {
     final s = raw.trim();
-    if (!s.startsWith(prefix)) return null;
+    if (!s.startsWith(prefix) || s.length > 2048) return null;
     try {
       final j = jsonDecode(utf8.decode(b64uDecode(s.substring(prefix.length))))
           as Map<String, dynamic>;
+      final srv = ServerInfo.fromJson(j);
+      final pairId = j['p'] as String;
+      final joinSecret = b64uDecode(j['s'] as String);
+      final inviterPub = b64uDecode(j['k'] as String);
+      if (!ServerInfo.isValidHost(srv.host) ||
+          pairId.isEmpty ||
+          pairId.length > 64 ||
+          joinSecret.length != 32 ||
+          inviterPub.length != 32 ||
+          inviterPub.every((b) => b == 0)) {
+        return null;
+      }
       return InviteCode(
-        server: ServerInfo.fromJson(j),
-        pairId: j['p'] as String,
-        joinSecret: b64uDecode(j['s'] as String),
-        inviterPub: b64uDecode(j['k'] as String),
+        server: srv,
+        pairId: pairId,
+        joinSecret: joinSecret,
+        inviterPub: inviterPub,
       );
     } catch (_) {
       return null;

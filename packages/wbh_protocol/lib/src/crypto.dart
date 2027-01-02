@@ -30,10 +30,19 @@ class WbhCrypto {
 
   // ---- session ------------------------------------------------------------
 
+  static bool _isAllZero(List<int> bytes) => bytes.every((b) => b == 0);
+
+  static void _validatePubKey(List<int> pub) {
+    if (pub.length != 32 || _isAllZero(pub)) {
+      throw ArgumentError('Invalid X25519 public key');
+    }
+  }
+
   static Future<SecretKey> sessionKey({
     required List<int> mySeed,
     required List<int> partnerPub,
   }) async {
+    _validatePubKey(partnerPub);
     final kp = await keyPairFromSeed(mySeed);
     final myPub = (await kp.extractPublicKey()).bytes;
     final shared = await _x25519.sharedSecretKey(
@@ -118,7 +127,9 @@ class WbhCrypto {
   static Future<List<int>> openJoinerKey(List<int> joinSecret, String sealed) async {
     final key = await _pairSealKey(joinSecret);
     final m = await open(key, sealed, senderId: 'join', kind: 'pair');
-    return b64uDecode(m['pub'] as String);
+    final pub = b64uDecode(m['pub'] as String);
+    _validatePubKey(pub);
+    return pub;
   }
 
   // ---- misc ---------------------------------------------------------------

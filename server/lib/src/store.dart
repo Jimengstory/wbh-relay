@@ -257,6 +257,24 @@ class Store {
     await saveState();
   }
 
+  /// Purges half-created QR pairing invites that were never scanned within [maxAgeMs].
+  int expireIncompletePairs(int cutoffMs) {
+    final expiredIds = pairs.values
+        .where((p) => !p.complete && p.createdAt < cutoffMs)
+        .map((p) => p.id)
+        .toList();
+    for (final id in expiredIds) {
+      final p = pairs.remove(id);
+      if (p == null) continue;
+      for (final devId in p.devices) {
+        final d = devices.remove(devId);
+        if (d != null) _byTokenHash.remove(d.tokenHash);
+      }
+      markDirty();
+    }
+    return expiredIds.length;
+  }
+
   // ---- envelopes ----------------------------------------------------------
 
   Future<Envelope> append({
